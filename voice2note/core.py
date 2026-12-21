@@ -8,7 +8,7 @@ import os
 import re
 import tempfile
 import time
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from datetime import date
 from pathlib import Path
 from urllib.parse import urlparse
@@ -27,6 +27,7 @@ class Segment:
     start: float
     text: str
     end: float | None = None
+    speaker: str | None = None
 
 
 @dataclass
@@ -99,6 +100,75 @@ def transcribe(
     return segments, str(detected_language)
 
 
+def diarize_segments(
+    path: Path,
+    segments: list[Segment],
+    *,
+    token: str | None = None,
+    pipeline=None,
+) -> list[Segment]:
+    """Assign local pyannote speaker turns to Whisper segments by maximum overlap."""
+    if pipeline is None:
+        # pyannote supports opting out of anonymous usage metrics via this variable.
+        os.environ.setdefault("PYANNOTE_METRICS_ENABLED", "0")
+        try:
+            from pyannote.audio import Pipeline
+        except ImportError as exc:
+            raise RuntimeError(
+                "Для различения говорящих установите extras: python -m pip install 'voice2note[diarization]'"
+            ) from exc
+        access_token = token or os.getenv("HF_TOKEN") or os.getenv("HUGGINGFACE_HUB_TOKEN")
+        try:
+            pipeline = Pipeline.from_pretrained(
+                "pyannote/speaker-diarization-community-1", token=access_token
+            )
+        except Exception as exc:
+            raise RuntimeError(
+                "Не удалось загрузить Community-1. Примите условия модели на Hugging Face и задайте "
+                "HF_TOKEN (или предварительно скачайте веса); подробность: "
+                f"{exc}"
+            ) from exc
+
+    try:
+        output = pipeline(str(path))
+    except Exception as exc:
+        raise RuntimeError(f"Локальная diarization не выполнена: {exc}") from exc
+    diarization = getattr(output, "exclusive_speaker_diarization", None)
+    if diarization is None:
+        diarization = getattr(output, "speaker_diarization", None)
+    if diarization is None:
+        raise RuntimeError("pyannote не вернул временные интервалы говорящих")
+
+    turns: list[tuple[float, float, str]] = []
+    for turn, speaker in diarization:
+        start = float(turn.start)
+        end = float(turn.end)
+        if end > start:
+            turns.append((start, end, str(speaker)))
+    turns.sort(key=lambda item: (item[0], item[1]))
+
+    labels: dict[str, str] = {}
+    result: list[Segment] = []
+    for index, segment in enumerate(segments):
+        end = segment.end
+        if end is None or end <= segment.start:
+            next_start = segments[index + 1].start if index + 1 < len(segments) else None
+            end = next_start if next_start is not None and next_start > segment.start else segment.start + 2.0
+        overlaps = [
+            (min(end, turn_end) - max(segment.start, turn_start), speaker)
+            for turn_start, turn_end, speaker in turns
+        ]
+        positive = [(overlap, speaker) for overlap, speaker in overlaps if overlap > 0]
+        if not positive:
+            result.append(segment)
+            continue
+        _, speaker_id = max(positive, key=lambda item: item[0])
+        if speaker_id not in labels:
+            labels[speaker_id] = f"Speaker {len(labels) + 1}"
+        result.append(replace(segment, speaker=labels[speaker_id]))
+    return result
+
+
 def _format_timestamp(seconds: float) -> str:
     total = max(0, int(seconds))
     hours, remainder = divmod(total, 3600)
@@ -107,7 +177,11 @@ def _format_timestamp(seconds: float) -> str:
 
 
 def transcript_text(segments: list[Segment]) -> str:
-    return "\n".join(f"[{_format_timestamp(segment.start)}] {segment.text}" for segment in segments)
+    return "\n".join(
+        f"[{_format_timestamp(segment.start)}] "
+        f"{segment.speaker + ': ' if segment.speaker else ''}{segment.text}"
+        for segment in segments
+    )
 
 
 def _subtitle_timestamp(seconds: float, separator: str) -> str:
@@ -135,7 +209,7 @@ def subtitles_text(segments: list[Segment], format: str) -> str:
             lines.append(str(index + 1))
         lines.extend([
             f"{_subtitle_timestamp(start, separator)} --> {_subtitle_timestamp(end, separator)}",
-            segment.text.strip(),
+            f"{segment.speaker + ': ' if segment.speaker else ''}{segment.text.strip()}",
             "",
         ])
     return "\n".join(lines).rstrip() + "\n"

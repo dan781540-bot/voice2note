@@ -20,7 +20,8 @@ dependencies = [
 [project.optional-dependencies]
 asr = ["faster-whisper>=1.0.0"]
 watch = ["watchdog>=4.0.0"]
-all = ["faster-whisper>=1.0.0", "watchdog>=4.0.0"]
+diarization = ["pyannote.audio>=4.0.0,<5"]
+all = ["faster-whisper>=1.0.0", "watchdog>=4.0.0", "pyannote.audio>=4.0.0,<5"]
 
 [project.scripts]
 voice2note = "voice2note.cli:app"

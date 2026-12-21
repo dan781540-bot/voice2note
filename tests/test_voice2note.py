@@ -53,6 +53,54 @@ class CoreTests(unittest.TestCase):
         self.assertEqual(segments, [Segment(1.25, "распознанная речь")])
         self.assertEqual(language, "ru")
 
+    def test_diarization_matches_speaker_turns_to_segments_by_overlap(self) -> None:
+        segments = [
+            Segment(0.2, "первая фраза", 1.1),
+            Segment(1.2, "вторая фраза", 2.2),
+            Segment(3.0, "третья фраза"),  # missing end is handled without failing
+            Segment(8.0, "без совпадающего интервала", 8.5),
+        ]
+        annotation = [
+            (SimpleNamespace(start=0.0, end=1.0), "speaker_0"),
+            (SimpleNamespace(start=1.0, end=2.5), "speaker_1"),
+            (SimpleNamespace(start=2.8, end=4.0), "speaker_0"),
+        ]
+        pipeline = Mock(return_value=SimpleNamespace(exclusive_speaker_diarization=annotation))
+
+        result = core.diarize_segments(Path("memo.wav"), segments, pipeline=pipeline)
+
+        pipeline.assert_called_once_with("memo.wav")
+        self.assertEqual([item.speaker for item in result], ["Speaker 1", "Speaker 2", "Speaker 1", None])
+        self.assertIn("[00:00] Speaker 1: первая фраза", core.transcript_text(result))
+        self.assertIn("Speaker 2: вторая фраза", core.subtitles_text(result, "srt"))
+
+    def test_diarization_uses_regular_annotation_if_exclusive_is_unavailable(self) -> None:
+        annotation = [(SimpleNamespace(start=0.0, end=2.0), "speaker_5")]
+        output = SimpleNamespace(exclusive_speaker_diarization=None, speaker_diarization=annotation)
+        result = core.diarize_segments(
+            Path("memo.wav"), [Segment(0.1, "hello", 0.8)], pipeline=Mock(return_value=output)
+        )
+        self.assertEqual(result[0].speaker, "Speaker 1")
+
+    def test_diarization_loads_community_pipeline_with_huggingface_token(self) -> None:
+        annotation = [(SimpleNamespace(start=0.0, end=2.0), "speaker_0")]
+        inference = Mock(return_value=SimpleNamespace(speaker_diarization=annotation))
+        fake_package = ModuleType("pyannote")
+        fake_package.__path__ = []  # type: ignore[attr-defined]
+        fake_audio = ModuleType("pyannote.audio")
+        fake_audio.Pipeline = Mock()  # type: ignore[attr-defined]
+        fake_audio.Pipeline.from_pretrained.return_value = inference  # type: ignore[attr-defined]
+        with (
+            patch.dict("sys.modules", {"pyannote": fake_package, "pyannote.audio": fake_audio}),
+            patch.dict("os.environ", {"HF_TOKEN": "test-token"}),
+        ):
+            result = core.diarize_segments(Path("memo.wav"), [Segment(0.1, "hello", 0.8)])
+        fake_audio.Pipeline.from_pretrained.assert_called_once_with(  # type: ignore[attr-defined]
+            "pyannote/speaker-diarization-community-1", token="test-token"
+        )
+        inference.assert_called_once_with("memo.wav")
+        self.assertEqual(result[0].speaker, "Speaker 1")
+
     def test_local_client_refuses_non_loopback_endpoints(self) -> None:
         with patch.object(core, "OpenAI") as openai:
             with self.assertRaisesRegex(ValueError, "локальные"):
@@ -163,6 +211,27 @@ class CliTests(unittest.TestCase):
             self.assertIn("- [ ] Проверить смету", notes[0].read_text(encoding="utf-8"))
             self.assertTrue(notes[0].with_suffix(".srt").is_file())
             self.assertTrue(notes[0].with_suffix(".vtt").is_file())
+
+    def test_file_command_can_enable_diarization(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            audio = root / "memo.wav"
+            audio.write_bytes(b"mock audio")
+            segments = [Segment(0, "Добрый день", 1.0, "Speaker 1")]
+            with (
+                patch.object(cli, "create_local_client", return_value=Mock()),
+                patch.object(cli, "wait_until_stable", return_value=True),
+                patch.object(cli, "transcribe", return_value=([Segment(0, "Добрый день", 1.0)], "ru")),
+                patch.object(cli, "diarize_segments", return_value=segments) as diarize,
+                patch.object(cli, "structure", return_value=NoteDraft("Разговор", "Заметка.")),
+            ):
+                result = self.runner.invoke(cli.app, [
+                    "file", str(audio), "--notes", str(root / "out"), "--diarize"
+                ])
+            self.assertEqual(result.exit_code, 0, result.output)
+            diarize.assert_called_once()
+            note = next((root / "out").glob("*.md")).read_text(encoding="utf-8")
+            self.assertIn("Speaker 1: Добрый день", note)
 
     def test_batch_recursively_processes_supported_audio_and_skips_other_files(self) -> None:
         with tempfile.TemporaryDirectory() as temp:

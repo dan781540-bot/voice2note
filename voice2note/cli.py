@@ -15,6 +15,7 @@ from .core import (
     AUDIO_EXTS,
     SKIP_SUFFIXES,
     create_local_client,
+    diarize_segments,
     is_audio_file,
     save_note,
     save_subtitles,
@@ -50,6 +51,7 @@ def _process_file(
     audio_language: str | None,
     note_language: str,
     subtitle_format: str = "none",
+    diarize: bool = False,
 ) -> Path | None:
     if not audio.is_file():
         raise ValueError(f"Не найден аудиофайл: {audio}")
@@ -65,6 +67,9 @@ def _process_file(
     if not segments:
         console.print(f"[yellow]Речь не обнаружена: {audio.name}[/yellow]")
         return None
+    if diarize:
+        with console.status("Различаю говорящих локальной моделью pyannote…"):
+            segments = diarize_segments(audio, segments)
 
     console.print(f"[dim]Распознано сегментов: {len(segments)}; язык аудио: {detected_language}[/dim]")
     with console.status(f"Структурирую локальной моделью [cyan]{llm_model}[/cyan]…"):
@@ -90,6 +95,7 @@ def file_command(
     audio_lang: str | None = typer.Option(None, "--audio-lang", help="Язык речи (автоопределение, если не задан)"),
     lang: str = typer.Option("ru", "--lang", "-l", help="Язык итоговой заметки"),
     subtitles: str = typer.Option("none", "--subtitles", help="Экспорт таймкодированной транскрипции: none/srt/vtt/both"),
+    diarize: bool = typer.Option(False, "--diarize/--no-diarize", help="Добавить метки говорящих (требуются веса Community-1)"),
     base_url: str | None = typer.Option(None, "--base-url", help="Только локальный OpenAI-compatible endpoint; по умолчанию Ollama"),
     api_key: str | None = typer.Option(None, "--api-key", help="Лучше задать OLLAMA_API_KEY в окружении"),
 ) -> None:
@@ -97,7 +103,7 @@ def file_command(
     try:
         _validate_subtitle_format(subtitles)
         client = create_local_client(base_url, api_key)
-        _process_file(audio, notes_dir, client, model, whisper, audio_lang, lang, subtitles)
+        _process_file(audio, notes_dir, client, model, whisper, audio_lang, lang, subtitles, diarize)
     except typer.BadParameter as exc:
         _handle_error(exc)
     except (ValueError, RuntimeError, OSError) as exc:
@@ -116,6 +122,7 @@ def batch(
     audio_lang: str | None = typer.Option(None, "--audio-lang"),
     lang: str = typer.Option("ru", "--lang", "-l"),
     subtitles: str = typer.Option("none", "--subtitles", help="Экспорт транскрипции: none/srt/vtt/both"),
+    diarize: bool = typer.Option(False, "--diarize/--no-diarize", help="Добавить метки говорящих (требуются веса Community-1)"),
     base_url: str | None = typer.Option(None, "--base-url"),
     api_key: str | None = typer.Option(None, "--api-key"),
 ) -> None:
@@ -138,7 +145,7 @@ def batch(
     completed = skipped = failed = 0
     for audio in audio_files:
         try:
-            result = _process_file(audio, notes_dir, client, model, whisper, audio_lang, lang, subtitles)
+            result = _process_file(audio, notes_dir, client, model, whisper, audio_lang, lang, subtitles, diarize)
         except Exception as exc:
             failed += 1
             console.print(f"[red]Не удалось обработать {audio.name}:[/red] {exc}")
@@ -161,7 +168,8 @@ def watch(
     model: str = typer.Option(DEFAULT_LLM_MODEL, "--model", "-m"),
     audio_lang: str | None = typer.Option(None, "--audio-lang"),
     lang: str = typer.Option("ru", "--lang", "-l"),
-    subtitles: str = typer.Option("none", "--subtitles", help="Экспорт транскрипции: none/srt/vtt/both"),
+    subtitles: str = typer.Option("none", "--subtitles", help="Экспорт таймкодированной транскрипции: none/srt/vtt/both"),
+    diarize: bool = typer.Option(False, "--diarize/--no-diarize", help="Добавить метки говорящих (требуются веса Community-1)"),
     base_url: str | None = typer.Option(None, "--base-url", help="Только локальный endpoint; по умолчанию Ollama"),
     api_key: str | None = typer.Option(None, "--api-key", help="Лучше задать OLLAMA_API_KEY в окружении"),
 ) -> None:
@@ -211,7 +219,7 @@ def watch(
                 if audio is None:
                     return
                 try:
-                    _process_file(audio, notes_dir, client, model, whisper, audio_lang, lang, subtitles)
+                    _process_file(audio, notes_dir, client, model, whisper, audio_lang, lang, subtitles, diarize)
                 except Exception as exc:
                     console.print(f"[red]Не удалось обработать {audio.name}:[/red] {exc}")
             finally:

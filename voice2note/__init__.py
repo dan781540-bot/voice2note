@@ -6,6 +6,7 @@ from .core import (
     NoteDraft,
     Segment,
     create_local_client,
+    diarize_segments,
     save_note,
     save_subtitles,
     structure,
@@ -15,6 +16,6 @@ from .core import (
 )
 
 __all__ = [
-    "NoteDraft", "Segment", "create_local_client", "save_note", "save_subtitles",
+    "NoteDraft", "Segment", "create_local_client", "diarize_segments", "save_note", "save_subtitles",
     "structure", "subtitles_text", "transcribe", "transcript_text",
 ]
