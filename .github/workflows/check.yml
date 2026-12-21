@@ -30,6 +30,7 @@ jobs:
         run: |
           voice2note --help
           voice2note file --help
+          voice2note batch --help
           voice2note watch --help
 
   watch-extra:

@@ -26,6 +26,7 @@ STRUCTURE_CHUNK_OVERLAP = 500
 class Segment:
     start: float
     text: str
+    end: float | None = None
 
 
 @dataclass
@@ -86,7 +87,11 @@ def transcribe(
     model = WhisperModel(model_size, device="auto", compute_type="auto")
     raw_segments, info = model.transcribe(str(path), language=language, vad_filter=True)
     segments = [
-        Segment(start=float(segment.start), text=str(segment.text).strip())
+        Segment(
+            start=float(segment.start),
+            text=str(segment.text).strip(),
+            end=float(segment.end) if getattr(segment, "end", None) is not None else None,
+        )
         for segment in raw_segments
         if str(segment.text).strip()
     ]
@@ -103,6 +108,53 @@ def _format_timestamp(seconds: float) -> str:
 
 def transcript_text(segments: list[Segment]) -> str:
     return "\n".join(f"[{_format_timestamp(segment.start)}] {segment.text}" for segment in segments)
+
+
+def _subtitle_timestamp(seconds: float, separator: str) -> str:
+    milliseconds = max(0, round(seconds * 1000))
+    hours, remainder = divmod(milliseconds, 3_600_000)
+    minutes, remainder = divmod(remainder, 60_000)
+    secs, millis = divmod(remainder, 1000)
+    return f"{hours:02d}:{minutes:02d}:{secs:02d}{separator}{millis:03d}"
+
+
+def subtitles_text(segments: list[Segment], format: str) -> str:
+    """Render timestamped segments as SubRip (SRT) or WebVTT captions."""
+    format = format.lower()
+    if format not in {"srt", "vtt"}:
+        raise ValueError("subtitle format must be 'srt' or 'vtt'")
+    lines = ["WEBVTT", ""] if format == "vtt" else []
+    separator = "." if format == "vtt" else ","
+    for index, segment in enumerate(segments):
+        start = max(0.0, segment.start)
+        end = segment.end
+        if end is None or end <= start:
+            next_start = segments[index + 1].start if index + 1 < len(segments) else None
+            end = next_start if next_start is not None and next_start > start else start + 2.0
+        if format == "srt":
+            lines.append(str(index + 1))
+        lines.extend([
+            f"{_subtitle_timestamp(start, separator)} --> {_subtitle_timestamp(end, separator)}",
+            segment.text.strip(),
+            "",
+        ])
+    return "\n".join(lines).rstrip() + "\n"
+
+
+def save_subtitles(segments: list[Segment], note_path: Path, format: str) -> list[Path]:
+    """Save SRT, VTT, or both next to a Markdown note."""
+    format = format.lower()
+    if format == "none":
+        return []
+    formats = ("srt", "vtt") if format == "both" else (format,)
+    if any(item not in {"srt", "vtt"} for item in formats):
+        raise ValueError("subtitle format must be 'none', 'srt', 'vtt', or 'both'")
+    outputs: list[Path] = []
+    for item in formats:
+        output = note_path.with_suffix(f".{item}")
+        output.write_text(subtitles_text(segments, item), encoding="utf-8")
+        outputs.append(output)
+    return outputs
 
 
 def _validate_local_endpoint(base_url: str) -> None:

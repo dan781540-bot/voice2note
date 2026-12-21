@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import re
 import tempfile
 import unittest
 from pathlib import Path
@@ -16,6 +17,15 @@ from voice2note import cli
 class CoreTests(unittest.TestCase):
     def test_timestamped_transcript_formats_hours_and_minutes(self) -> None:
         self.assertEqual(core.transcript_text([Segment(4.9, "hello"), Segment(3661, "later")]), "[00:04] hello\n[01:01:01] later")
+
+    def test_subtitle_exports_preserve_millisecond_timestamps(self) -> None:
+        segments = [Segment(0.3, "first cue", 1.25), Segment(61.5, "second cue", 63.0)]
+        srt = core.subtitles_text(segments, "srt")
+        vtt = core.subtitles_text(segments, "vtt")
+        self.assertIn("00:00:00,300 --> 00:00:01,250", srt)
+        self.assertIn("00:01:01,500 --> 00:01:03,000", srt)
+        self.assertTrue(vtt.startswith("WEBVTT\n\n"))
+        self.assertIn("00:00:00.300 --> 00:00:01.250", vtt)
 
     def test_wait_until_stable_accepts_nonempty_unchanged_file(self) -> None:
         with tempfile.TemporaryDirectory() as temp:
@@ -145,12 +155,37 @@ class CliTests(unittest.TestCase):
                 patch.object(cli, "structure", return_value=NoteDraft("Проверка сметы", "Нужно проверить смету.", tasks=["Проверить смету"])),
             ):
                 result = self.runner.invoke(cli.app, [
-                    "file", str(audio), "--notes", str(root / "out"), "--base-url", "http://localhost:11434/v1"
+                    "file", str(audio), "--notes", str(root / "out"), "--base-url", "http://localhost:11434/v1", "--subtitles", "both"
                 ])
             self.assertEqual(result.exit_code, 0, result.output)
             notes = list((root / "out").glob("*.md"))
             self.assertEqual(len(notes), 1)
             self.assertIn("- [ ] Проверить смету", notes[0].read_text(encoding="utf-8"))
+            self.assertTrue(notes[0].with_suffix(".srt").is_file())
+            self.assertTrue(notes[0].with_suffix(".vtt").is_file())
+
+    def test_batch_recursively_processes_supported_audio_and_skips_other_files(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            (root / "top.wav").write_bytes(b"audio")
+            nested = root / "nested"
+            nested.mkdir()
+            (nested / "second.m4a").write_bytes(b"audio")
+            (nested / "readme.txt").write_text("not audio", encoding="utf-8")
+            client = Mock()
+
+            def fake_process(audio, notes_dir, *_args):
+                return notes_dir / f"{audio.stem}.md"
+
+            with (
+                patch.object(cli, "create_local_client", return_value=client),
+                patch.object(cli, "_process_file", side_effect=fake_process) as process,
+            ):
+                result = self.runner.invoke(cli.app, ["batch", str(root), "--recursive", "--notes", str(root / "out")])
+            self.assertEqual(result.exit_code, 0, result.output)
+            self.assertEqual(process.call_count, 2)
+            plain_output = re.sub(r"\x1b\[[0-9;]*m", "", result.output)
+            self.assertIn("Готово: 2; пропущено: 0; ошибок: 0", plain_output)
 
     def test_file_command_rejects_unsupported_audio_extension(self) -> None:
         with tempfile.TemporaryDirectory() as temp:
